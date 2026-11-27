@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -18,7 +20,20 @@ import (
 	"github.com/namra4122/nm-multiplexer/internal/telemetry"
 )
 
-const socketPath = "./server/server.sock"
+const (
+	socketPath = "./server/server.sock"
+	// logPath holds every raw chunk clients send over /stream. *.log is
+	// gitignored.
+	logPath = "./server/stream.log"
+)
+
+// app is the state the handlers share for the server's lifetime.
+type app struct {
+	started  time.Time
+	log      *streamLog
+	nextConn atomic.Int64   // numbers stream connections: conn-1, conn-2, …
+	streams  sync.WaitGroup // hijacked streams still running
+}
 
 // responseJSON serializes data, records the serialized output on the handler
 // span from ctx, and writes it.
@@ -48,24 +63,38 @@ func healthCheck(w http.ResponseWriter, r *http.Request) {
 	responseJSON(ctx, w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
-func readMemory(w http.ResponseWriter, r *http.Request) {
+// serverStats is what /memory reports. The client polls it every 300ms for
+// its status bar.
+type serverStats struct {
+	HeapBytes     uint64  `json:"heap_bytes"`     // live Go heap objects
+	SysBytes      uint64  `json:"sys_bytes"`      // everything the Go runtime got from the OS
+	LogBytes      int64   `json:"log_bytes"`      // size of stream.log
+	UptimeSeconds float64 `json:"uptime_seconds"` // since this server process started
+}
+
+func (a *app) readMemory(w http.ResponseWriter, r *http.Request) {
 	ctx, span := tracer.Start(r.Context(), "handler.memory")
 	defer span.End()
 
+	// ReadMemStats briefly stops the world. At ~3 calls a second that is
+	// negligible; at thousands it would show up in latency.
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
-	responseJSON(ctx, w, http.StatusOK, map[string]int{
-		"status": http.StatusOK,
-		"memory": int(m.Alloc),
+	responseJSON(ctx, w, http.StatusOK, serverStats{
+		HeapBytes:     m.HeapAlloc,
+		SysBytes:      m.Sys,
+		LogBytes:      a.log.Size(),
+		UptimeSeconds: time.Since(a.started).Seconds(),
 	})
 }
 
 // newHandler builds the layered stack: otelhttp (server span, extracts the
 // client's traceparent) -> capture middleware -> route handlers.
-func newHandler() http.Handler {
+func newHandler(a *app) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", healthCheck)
-	mux.HandleFunc("/memory", readMemory)
+	mux.HandleFunc("/memory", a.readMemory)
+	mux.HandleFunc("/stream", a.stream)
 	return otelhttp.NewHandler(capture(mux), "nmux-server",
 		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
 			return "server " + r.Method + " " + r.URL.Path
@@ -89,13 +118,25 @@ func run() error {
 		}
 	}()
 
+	chunkLog, err := openStreamLog(logPath)
+	if err != nil {
+		return err
+	}
+	defer chunkLog.Close()
+	a := &app{started: time.Now(), log: chunkLog}
+
 	os.Remove(socketPath)
 	listener, err := net.Listen("unix", socketPath)
 	if err != nil {
 		return err
 	}
 
-	srv := &http.Server{Handler: newHandler()}
+	srv := &http.Server{
+		Handler: newHandler(a),
+		// Every request context derives from ctx, so a signal reaches the
+		// hijacked streams too (see the AfterFunc in stream.go).
+		BaseContext: func(net.Listener) context.Context { return ctx },
+	}
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -103,10 +144,13 @@ func run() error {
 		_ = srv.Shutdown(shutdownCtx)
 	}()
 
-	log.Printf("listening on %s", socketPath)
-	if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	log.Printf("listening on %s, logging streams to %s", socketPath, logPath)
+	if err := srv.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
+	// Shutdown does not wait for hijacked connections; wait here so their
+	// spans end before the tracing flush above runs.
+	a.streams.Wait()
 	return nil
 }
 

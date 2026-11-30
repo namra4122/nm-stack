@@ -29,14 +29,18 @@ const streamProtocol = "nmux-stream"
 const statsInterval = 300 * time.Millisecond
 
 // runStream holds one long-lived connection to the server for the whole
-// session. The terminal stays in normal (cooked) mode: you type a line, the
-// line discipline echoes and edits it, and Enter sends it. ^D ends the session
-// cleanly, ^C ends it straight away.
+// session. The server runs bash on its own PTY; this side only copies bytes.
+//
+// Your terminal goes into raw mode, so every keystroke (backspace = 0x7f,
+// ^C = 0x03, arrows = ESC [ A …) is sent as-is. Editing, echo and signals are
+// done by the line discipline of the server's PTY, not this terminal's. The
+// session ends when bash exits (`exit` or ^D at the prompt), which closes the
+// stream.
 //
 // Three things run at once:
 //
-//	stdin → socket          (main input goroutine, one span per chunk)
-//	socket → screen         (greeting and acks from the server)
+//	stdin → socket          (input goroutine, one span per chunk)
+//	socket → screen         (greeting, then bash's output)
 //	/memory every 300ms → status bar on the bottom row
 func runStream(ctx context.Context) (err error) {
 	ctx, cancel := context.WithCancel(ctx)
@@ -48,14 +52,30 @@ func runStream(ctx context.Context) (err error) {
 	}()
 	started := time.Now()
 
-	conn, fromServer, err := dialStream(ctx)
+	scr := newScreen(os.Stdout)
+	defer scr.Close()
+
+	// bash gets the window minus the status row. Resizing after start is
+	// milestone 4; until then the size is fixed at what it was here.
+	rows, cols := scr.ShellSize()
+	span.SetAttributes(attribute.Int("pty.rows", rows), attribute.Int("pty.cols", cols))
+
+	conn, fromServer, err := dialStream(ctx, rows, cols)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
 
-	scr := newScreen(os.Stdout)
-	defer scr.Close()
+	// Raw mode last, so the deferred Restore runs first on the way out (defers
+	// run in reverse) and any error printed after returning looks normal.
+	if term.IsTerminal(int(os.Stdin.Fd())) {
+		prev, err := term.MakeRaw(int(os.Stdin.Fd()))
+		if err != nil {
+			return err
+		}
+		defer term.Restore(int(os.Stdin.Fd()), prev)
+		span.AddEvent("terminal.raw")
+	}
 
 	serverDone := make(chan error, 1)
 	go func() {
@@ -107,13 +127,20 @@ func runStream(ctx context.Context) (err error) {
 // It returns a bufio.Reader for the server side because http.ReadResponse
 // may have read past the 101 header into the greeting; those bytes live in
 // the reader's buffer, and reading conn directly would lose them.
-func dialStream(ctx context.Context) (_ net.Conn, _ *bufio.Reader, err error) {
+func dialStream(ctx context.Context, rows, cols int) (_ net.Conn, _ *bufio.Reader, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://unix/stream", nil)
 	if err != nil {
 		return nil, nil, err
 	}
 	req.Header.Set("Connection", "Upgrade")
 	req.Header.Set("Upgrade", streamProtocol)
+	// The server sizes the PTY from these before bash starts, and sets TERM
+	// so bash knows which escape sequences this terminal understands.
+	req.Header.Set("Nmux-Rows", strconv.Itoa(rows))
+	req.Header.Set("Nmux-Cols", strconv.Itoa(cols))
+	if t := os.Getenv("TERM"); t != "" {
+		req.Header.Set("Nmux-Term", t)
+	}
 	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(req.Header))
 
 	ctx, span := tracer.Start(ctx, "stream.dial")
@@ -147,8 +174,8 @@ func dialStream(ctx context.Context) (_ net.Conn, _ *bufio.Reader, err error) {
 }
 
 // tracedWriter wraps the socket so each chunk sent gets a span holding its
-// raw bytes. Unlike the local shell mode, this records what you type; that is
-// the point of this milestone, but don't type secrets into it.
+// raw bytes. In raw mode a chunk is usually one keystroke. This records what
+// you type, passwords included, so don't type secrets into it.
 type tracedWriter struct {
 	ctx context.Context
 	w   io.Writer
@@ -276,18 +303,31 @@ func newScreen(f *os.File) *screen {
 	return s
 }
 
-// layout (re)sets the scroll region when the window height changes. Called
+// layout sets the scroll region to all rows but the last. It runs on every
+// status draw, not only when the height changes, because programs inside the
+// shell (clear, reset, vim, less) reset or replace the scroll region. Called
 // with mu held or before other goroutines start.
 func (s *screen) layout() (cols int) {
 	cols, rows, err := term.GetSize(s.fd)
 	if err != nil || rows < 2 {
 		return 0
 	}
-	if rows != s.rows {
-		s.rows = rows
-		fmt.Fprintf(s.f, "\x1b7\x1b[1;%dr\x1b8", rows-1)
-	}
+	s.rows = rows
+	fmt.Fprintf(s.f, "\x1b7\x1b[1;%dr\x1b8", rows-1)
 	return cols
+}
+
+// ShellSize is the area left for the shell: the window minus the status row,
+// or 24x80 when stdout is not a terminal.
+func (s *screen) ShellSize() (rows, cols int) {
+	if !s.tty {
+		return 24, 80
+	}
+	cols, rows, err := term.GetSize(s.fd)
+	if err != nil || rows < 2 {
+		return 24, 80
+	}
+	return rows - 1, cols
 }
 
 func (s *screen) Write(p []byte) (int, error) {
@@ -315,7 +355,7 @@ func (s *screen) SetStatus(text string) {
 }
 
 // Close gives the terminal back: full-screen scrolling again, the status row
-// cleared, and the cursor on the bottom row so the shell prompt lands there.
+// cleared, and the cursor on the bottom row so your own prompt lands there.
 func (s *screen) Close() {
 	if !s.tty {
 		return
@@ -323,6 +363,6 @@ func (s *screen) Close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.rows > 0 {
-		fmt.Fprintf(s.f, "\x1b[r\x1b[%d;1H\x1b[2K", s.rows)
+		fmt.Fprintf(s.f, "\x1b[r\x1b[%d;1H\x1b[2K\r\n", s.rows)
 	}
 }

@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>nmux traces</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header>
+    <h1>nmux traces</h1>
+    <span id="updated" class="muted">Loading…</span>
+    <a id="jaeger" target="_blank" rel="noreferrer">Open Jaeger ↗</a>
+  </header>
+
+  <div id="error" role="alert" hidden></div>
+
+  <form id="filters">
+    <label>Time range
+      <select id="range">
+        <option value="15">Last 15 minutes</option>
+        <option value="60">Last hour</option>
+        <option value="1440">Last 24 hours</option>
+        <option value="10080" selected>Last 7 days</option>
+      </select>
+    </label>
+    <label>Type
+      <select id="kind"><option value="">All types</option></select>
+    </label>
+    <label>Search
+      <input id="search" type="search" placeholder="Span, attribute or trace ID">
+    </label>
+    <label class="check"><input id="errors" type="checkbox"> Errors only</label>
+    <label class="check"><input id="polls" type="checkbox"> Show status polls</label>
+    <label class="check"><input id="live" type="checkbox" checked> Refresh every 5s</label>
+  </form>
+
+  <main id="content">
+    <section id="tiles" aria-label="Summary"></section>
+
+    <section class="card">
+      <h2>Timeline</h2>
+      <p class="muted">Each mark is one trace, as wide as it lasted. Click one to open it.</p>
+      <div id="timeline"></div>
+    </section>
+
+    <div class="split">
+      <section class="card">
+        <h2>Traces</h2>
+        <div id="list"></div>
+      </section>
+      <section class="card">
+        <div id="detail"></div>
+      </section>
+    </div>
+  </main>
+  <div id="tooltip" hidden></div>
+</body>
+</html>
